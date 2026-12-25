@@ -6,9 +6,9 @@ deterministic default plan so the pipeline always proceeds. Step names are
 validated against a fixed allowlist.
 
 Error cases return `{"error": ...}` which the pipeline surfaces to the UI:
-  - target_not_binary  (profile target has != 2 classes)
+  - target_not_binary  (legacy key: profile target has < 2 classes)
   - single_group       (sensitive column has < 2 groups)
-  - prediction_not_binary (Mode B prediction column not binary)
+  - prediction_not_binary (Mode B prediction column not binary for a binary target)
 """
 
 from __future__ import annotations
@@ -28,6 +28,30 @@ ALLOWED_STEPS = {
 # Steps that are the *default* plan per mode, excluding profile (already run).
 DEFAULT_PLAN_TRAIN = ["baseline", "group_metrics", "explain", "flag", "mitigate"]
 DEFAULT_PLAN_PREDICTIONS = ["ingest_predictions", "group_metrics", "flag"]
+
+
+MULTICLASS_UNSUPPORTED_STEPS = ("mitigate", "threshold_mitigate")
+
+
+def _is_multiclass(profile: dict) -> bool:
+    return len(profile.get("target_counts") or {}) > 2
+
+
+def _apply_multiclass_plan_rules(plan: dict, multiclass: bool) -> dict:
+    """Drop binary-only mitigation steps for multi-class audits."""
+    if not multiclass:
+        return plan
+    steps = list(plan.get("steps") or [])
+    skipped = [s for s in steps if s in MULTICLASS_UNSUPPORTED_STEPS]
+    if not skipped:
+        return plan
+    adjusted = dict(plan)
+    adjusted["steps"] = [s for s in steps if s not in MULTICLASS_UNSUPPORTED_STEPS]
+    adjusted["warnings"] = list(plan.get("warnings") or []) + [
+        "multi-class target: skipped binary-only mitigation step(s): "
+        + ", ".join(skipped)
+    ]
+    return adjusted
 
 
 def default_plan(config: dict) -> dict:
@@ -56,7 +80,7 @@ def default_plan(config: dict) -> dict:
 def check_profile_errors(profile: dict, config: dict) -> str | None:
     """Return an error key if the profile forbids an audit, else None."""
     target_counts = profile.get("target_counts") or {}
-    if len(target_counts) != 2:
+    if len(target_counts) < 2:
         return "target_not_binary"
     group_counts = profile.get("group_counts") or {}
     if len(group_counts) < 2:
@@ -132,7 +156,8 @@ def plan_for(profile: dict, config: dict, *, chat=None, purpose: str = "planner"
     if error:
         return {"error": error}
 
-    fallback = default_plan(config)
+    multiclass = _is_multiclass(profile)
+    fallback = _apply_multiclass_plan_rules(default_plan(config), multiclass)
     chat_fn = chat or llm.chat
     try:
         if chat is None and not llm.has_credentials():
@@ -149,7 +174,9 @@ def plan_for(profile: dict, config: dict, *, chat=None, purpose: str = "planner"
                 if isinstance(parsed, dict):
                     sanitized = _sanitize_plan(parsed)
                     if sanitized:
-                        return sanitized
+                        adjusted = _apply_multiclass_plan_rules(sanitized, multiclass)
+                        if adjusted.get("steps"):
+                            return adjusted
         return fallback
     except Exception:
         # any planner failure -> deterministic default plan
@@ -200,7 +227,8 @@ def _planner_prompt(profile: dict, config: dict) -> str:
 
 
 _PLANNER_SYSTEM = (
-    "You are the planning module of a fairness-audit agent for tabular binary classifiers. "
+    "You are the planning module of a fairness-audit agent for tabular binary or "
+    "multi-class classifiers. "
     "You never see raw data rows; you see only a schema and summary statistics.\n"
     "Your job: produce an ordered audit plan as JSON. Do not write code.\n"
     "Rules:\n"
@@ -211,6 +239,8 @@ _PLANNER_SYSTEM = (
     "- If config.mode is 'predictions': use ingest_predictions instead of baseline; never "
     "include explain or mitigate; include threshold_mitigate ONLY if a score column is present. "
     "Add a warning listing each skipped analysis and why.\n"
+    "- If profile.target_counts has more than 2 classes: omit mitigate and threshold_mitigate "
+    "and add a warning because mitigation is binary-only.\n"
     "- If a group has fewer than 30 samples, add a warning; do not skip the audit.\n"
     "- Exclude the sensitive column from model features unless config says otherwise.\n"
     "- Suggest columns that look like identifiers (IDs, names) for exclusion.\n"

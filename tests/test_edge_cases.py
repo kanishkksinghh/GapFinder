@@ -40,13 +40,46 @@ def base_synthetic(n_rows=600, seed=42):
 class TestTrainModeEdges:
     def test_non_binary_target_clear_error(self, offline_env, tmp_path):
         dat = base_synthetic()
-        dat["target"] = np.where(dat["target"] == 1, np.arange(len(dat)) % 3, 0)
+        dat["target"] = 0
         res = pipeline.run_audit(write_csv(tmp_path, dat), {"mode": "train",
                                                            "target_col": "target",
                                                            "sensitive_col": "group"},
                                  run_id="edge_target")
         assert not res.ok
         assert "binary" in res.error.lower()
+
+    def test_multiclass_target_train_mode_succeeds(self, offline_env, tmp_path):
+        dat = base_synthetic()
+        dat["target"] = np.where(dat["target"] == 1, np.arange(len(dat)) % 3, 0)
+        res = pipeline.run_audit(write_csv(tmp_path, dat), {"mode": "train",
+                                                           "target_col": "target",
+                                                           "sensitive_col": "group"},
+                                 run_id="edge_multiclass")
+        assert res.ok, res.error
+        executed = [s["step"] for s in res.steps]
+        assert "mitigate" not in executed
+        assert "explain" in executed
+        gm = json.loads((res.run_dir / "group_metrics.json").read_text(encoding="utf-8"))
+        assert "equal_opportunity" in gm["gaps"]
+        assert len(gm["gaps"]["demographic_parity"]["group_values"]) == 2
+
+    def test_multiclass_target_predictions_mode_succeeds(self, offline_env, tmp_path):
+        df = pd.DataFrame({
+            "y_true": ["low", "med", "high", "low", "med", "high"] * 12,
+            "y_pred": (["low", "med", "high", "low", "med", "high"] * 6)
+            + (["low", "med", "low", "low", "med", "low"] * 6),
+            "group": ["A"] * 36 + ["B"] * 36,
+        })
+        res = pipeline.run_audit(
+            write_csv(tmp_path, df, name="mc_preds.csv"),
+            {"mode": "predictions", "target_col": "y_true",
+             "pred_col": "y_pred", "sensitive_col": "group"},
+            run_id="edge_multiclass_b",
+        )
+        assert res.ok, res.error
+        gm = json.loads((res.run_dir / "group_metrics.json").read_text(encoding="utf-8"))
+        assert gm["gaps"]["equal_opportunity"]["gap"] == pytest.approx(1 / 3)
+        assert len(gm["gaps"]["demographic_parity"]["group_values"]) == 2
 
     def test_single_group_clear_error(self, offline_env, tmp_path):
         dat = base_synthetic()

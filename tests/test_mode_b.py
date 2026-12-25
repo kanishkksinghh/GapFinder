@@ -18,7 +18,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from agent import config, llm, pipeline, sandbox, specs
+from agent import config, llm, loop, pipeline, sandbox, specs
 from reporting import number_validator
 from tests.make_synthetic import make_predictions, make_synthetic
 

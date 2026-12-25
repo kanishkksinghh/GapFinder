@@ -63,6 +63,22 @@ def to_binary_01(values, warn):
     return np.array([mapping[str(v)] for v in values], dtype=int)
 
 
+def encode_target(values, warn):
+    """Encode binary or multi-class target values as contiguous ints 0..K-1."""
+    uniq = pd.unique(values)
+    if len(uniq) < 2:
+        raise ValueError(f"target must have at least 2 classes, found {len(uniq)}")
+    if len(uniq) == 2:
+        return to_binary_01(values, warn)
+    labels = sorted(pd.Series(uniq).astype(str).tolist())
+    mapping = {v: i for i, v in enumerate(labels)}
+    warn.append(
+        f"multiclass target ({len(labels)} classes) encoded as 0..{len(labels) - 1}: "
+        + ", ".join(f"{lbl} -> {i}" for i, lbl in enumerate(labels))
+    )
+    return np.array([mapping[str(v)] for v in values], dtype=int)
+
+
 def build_model_and_data(data_path: str, config: dict):
     """Preprocess + split exactly like baseline.py; returns everything needed."""
     target_col = config.get("target_col", "target") or "target"
@@ -75,7 +91,7 @@ def build_model_and_data(data_path: str, config: dict):
     dup_header = [c for c in raw_header if raw_header.count(c) > 1]
     if dup_header:
         raise ValueError(f"duplicate column names are not supported: {dup_header}")
-    y = to_binary_01(df[target_col], warnings)
+    y = encode_target(df[target_col], warnings)
     if sensitive_col not in df.columns:
         sensitive_col = df.select_dtypes(include="object").columns[0]
     groups = df[sensitive_col].astype(str)
@@ -135,10 +151,15 @@ def fit_best_model(Xtr, ytr, Xte, yte):
     models["logistic_regression"] = lr
     models["gradient_boosting"] = gb
     accs = {n: accuracy_score(yte, m.predict(Xte)) for n, m in models.items()}
+    is_multiclass = len(np.unique(ytr)) > 2
     aurocs = {}
     for n, m in models.items():
         try:
-            aurocs[n] = roc_auc_score(yte, m.predict_proba(Xte)[:, 1])
+            probs = m.predict_proba(Xte)
+            if is_multiclass:
+                aurocs[n] = roc_auc_score(yte, probs, multi_class="ovr", average="macro")
+            else:
+                aurocs[n] = roc_auc_score(yte, probs[:, 1])
         except ValueError as exc:
             warnings.append(f"AUROC for {n} unavailable: {exc}")
             aurocs[n] = None
@@ -313,8 +334,9 @@ def _mean_abs_shap(
 
 def permutation_importance_fallback(model, Xtr, ytr, Xte, yte, feature_names):
     try:
+        scoring = "accuracy" if len(np.unique(yte)) > 2 else "roc_auc"
         res = permutation_importance(model, Xte, yte, n_repeats=5, random_state=EXPLAIN_SEED,
-                                     scoring="roc_auc", n_jobs=1)
+                                     scoring=scoring, n_jobs=1)
         return dict(zip(feature_names, res.importances_mean))
     except Exception as exc:
         warnings.append(f"permutation importance failed ({exc}); returning empty summary")

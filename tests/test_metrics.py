@@ -293,6 +293,9 @@ class TestMulticlassMetrics:
         assert out["gaps"]["fpr_difference"]["worse_group"] == "B"
         # Selection rate for class 0 is 4/6 in B vs 2/6 in A (and for class 2 is 0 vs 2/6) -> max OvR gap = 1/3
         assert out["gaps"]["demographic_parity"]["gap"] == pytest.approx(1 / 3)
+        assert [gv["group"] for gv in out["gaps"]["demographic_parity"]["group_values"]] == ["A", "B"] or [
+            gv["group"] for gv in out["gaps"]["demographic_parity"]["group_values"]
+        ] == ["B", "A"]
 
     def test_baseline_multiclass_sandbox_end_to_end(self, tmp_path, monkeypatch):
         from agent import config

@@ -124,9 +124,17 @@ class TestPlanner:
         assert plan["steps"] == ["ingest_predictions", "group_metrics", "flag", "threshold_mitigate"]
 
     def test_target_not_binary_error(self):
-        profile = self._profile(target_counts={"0": 100, "1": 50, "2": 10})
+        profile = self._profile(target_counts={"0": 100})
         res = planner.plan_for(profile, {"mode": "train"})
         assert res == {"error": "target_not_binary"}
+
+    def test_multiclass_target_skips_mitigation(self):
+        profile = self._profile(target_counts={"0": 100, "1": 50, "2": 10})
+        res = planner.plan_for(profile, {"mode": "train"})
+        assert "mitigate" not in res["steps"]
+        assert "baseline" in res["steps"]
+        assert "group_metrics" in res["steps"]
+        assert any("multi-class" in w.lower() for w in res.get("warnings", []))
 
     def test_single_group_error(self):
         profile = self._profile(group_counts={"A": 100})
@@ -310,7 +318,7 @@ class TestPipeline:
 
     def test_non_binary_target_friendly_error(self, offline_env, tmp_path):
         import pandas as pd
-        df = pd.DataFrame({"y": [0, 1, 2, 0], "g": ["A", "A", "B", "B"],
+        df = pd.DataFrame({"y": [0, 0, 0, 0], "g": ["A", "A", "B", "B"],
                            "f1": [1, 2, 3, 4]})
         csv_path = self._write_csv(tmp_path, df)
         res = pipeline.run_audit(csv_path, {"mode": "train", "target_col": "y",

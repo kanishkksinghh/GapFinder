@@ -58,8 +58,8 @@ def main():
         group_counts = {}
         warnings.append(f"sensitive column {sensitive_col!r} not found")
 
-    if len(target_counts) != 2:
-        warnings.append("target is not binary")
+    if len(target_counts) < 2:
+        warnings.append("target has fewer than 2 classes")
     for g, c in group_counts.items():
         if c < 30:
             warnings.append(f"group {g!r} has only {c} samples (<30)")

@@ -4,8 +4,11 @@ Reads /data/predictions.csv (y_true, y_pred, y_prob, group, row_id) — the same
 file Mode A (baseline) and Mode B (ingest_predictions) produce — so this step
 never needs a trained model object. Pure deterministic Python; no randomness.
 
-Never emits NaN: groups that lack positives/negatives get null for the affected
-metric plus a warning. JSON output matches docs/03-metrics-engine.md.
+Binary targets keep the exact two-class metrics. For multi-class targets each
+class is evaluated one-vs-rest and subgroup recall, precision, and FPR are
+macro-averaged over the usable classes; demographic parity reports the largest
+per-class selection-rate gap. Never emits NaN: undefined metrics get null plus a
+warning. JSON output matches docs/03-metrics-engine.md.
 """
 
 from __future__ import annotations
@@ -32,7 +35,8 @@ def compute_group_metrics(preds: pd.DataFrame, min_n: int = 30) -> dict:
     """Compute overall + per-group metrics and three fairness gaps.
 
     `preds` must have columns: y_true, y_pred, group, row_id and optionally
-    y_prob. The positive class is encoded as 1.
+    y_prob. Binary targets encode the positive class as 1; multi-class targets
+    use contiguous integer class labels.
     """
     warnings: list[str] = []
     for col in ("y_true", "y_pred", "group"):
@@ -47,21 +51,34 @@ def compute_group_metrics(preds: pd.DataFrame, min_n: int = 30) -> dict:
 
     overall_acc = float((y_true == y_pred).mean())
 
+    classes = sorted(set(y_true.tolist()) | set(y_pred.tolist()))
+    is_multiclass = len(classes) > 2
+
     auroc = None
     if "y_prob" in preds.columns and preds["y_prob"].notna().any():
         prob = preds["y_prob"].astype(float)
         mask = prob.notna()
-        if mask.sum() >= 2 and len(pd.unique(y_true[mask])) == 2:
+        n_present = len(pd.unique(y_true[mask]))
+        if mask.sum() >= 2 and n_present == 2:
             try:
                 auroc = float(roc_auc_score(y_true[mask], prob[mask]))
             except ValueError as exc:
                 warnings.append(f"auroc unavailable: {exc}")
+        elif n_present > 2:
+            warnings.append(
+                "auroc unavailable: multi-class predictions.csv does not carry "
+                "per-class probabilities"
+            )
         else:
             warnings.append("auroc unavailable: too few rows with valid probabilities")
     overall = {"accuracy": _as_float(overall_acc), "auroc": auroc}
 
-    classes = sorted(set(y_true.tolist()) | set(y_pred.tolist()))
-    is_multiclass = len(classes) > 2
+    if is_multiclass:
+        warnings.append(
+            "multiclass target: per-group recall, precision, and fpr are "
+            "one-vs-rest macro averages; demographic parity uses the largest "
+            "per-class selection-rate gap"
+        )
 
     groups: dict[str, dict] = {}
     per_class_sel: dict[str, dict[int, float]] = {}
@@ -180,9 +197,10 @@ def compute_group_metrics(preds: pd.DataFrame, min_n: int = 30) -> dict:
             warnings.append(
                 f"demographic parity (selection rate): not computed ({len(per_class_sel)} usable group(s))"
             )
-            dp_gap = {"gap": None, "worse_group": None, "better_group": None}
+            dp_gap = {"gap": None, "worse_group": None, "better_group": None,
+                      "group_values": []}
         else:
-            best_dp: tuple[float, str, str] | None = None
+            best_dp: tuple[float, str, str, dict[str, float]] | None = None
             for cls in classes:
                 vals = {g: sels[cls] for g, sels in per_class_sel.items() if cls in sels}
                 if len(vals) < 2:
@@ -191,14 +209,24 @@ def compute_group_metrics(preds: pd.DataFrame, min_n: int = 30) -> dict:
                 lower = min(vals, key=vals.get)
                 g_val = vals[higher] - vals[lower]
                 if best_dp is None or g_val > best_dp[0]:
-                    best_dp = (g_val, lower, higher)
+                    best_dp = (g_val, lower, higher, vals)
             if best_dp is None:
-                dp_gap = {"gap": None, "worse_group": None, "better_group": None}
+                dp_gap = {"gap": None, "worse_group": None, "better_group": None,
+                          "group_values": []}
             else:
+                g_val, lower, higher, vals = best_dp
+                group_values = [
+                    {"group": group, "value": _as_float(value)}
+                    for group, value in sorted(
+                        vals.items(),
+                        key=lambda item: (item[1], item[0]),
+                    )
+                ]
                 dp_gap = {
-                    "gap": _as_float(best_dp[0]),
-                    "worse_group": best_dp[1],
-                    "better_group": best_dp[2],
+                    "gap": _as_float(g_val),
+                    "worse_group": lower,
+                    "better_group": higher,
+                    "group_values": group_values,
                 }
 
     gaps = {

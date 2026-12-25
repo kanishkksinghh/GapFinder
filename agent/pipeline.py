@@ -69,8 +69,8 @@ def _plan_levels(steps: list[str]) -> list[list[str]]:
 
 _ERROR_MESSAGES = {
     "target_not_binary": (
-        "The target column must be binary (exactly two distinct classes). "
-        "Please choose a binary target column and try again."
+        "The target column must have at least two distinct classes "
+        "(binary or multi-class). Please choose another target column and try again."
     ),
     "single_group": (
         "The sensitive column must contain at least two groups to compare. "

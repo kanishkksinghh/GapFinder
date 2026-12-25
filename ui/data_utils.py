@@ -136,7 +136,7 @@ def column_stats(df: pd.DataFrame, col: str) -> dict:
 # --------------------------------------------------------------------------
 
 ROLE_HELP = {
-    "target": "Ground-truth label column. The audit compares predicted vs true outcomes, so a real binary outcome is required.",
+    "target": "Ground-truth label column. The audit compares predicted vs true outcomes; a real outcome with at least two classes (binary or multi-class) is required.",
     "sensitive": "The protected attribute (e.g. sex, race, age band). Groups are defined by its distinct values.",
     "prediction": "Your model's predicted label column. Only present in 'bring your own predictions' mode.",
     "score": "Optional model probability/score in [0, 1]. Enables AUROC and threshold diagnostics.",
@@ -156,7 +156,8 @@ def validate_roles(df: pd.DataFrame, roles: dict) -> list[str]:
     """Return a list of human-readable problems with the role assignment.
 
     `roles` keys: target, sensitive, prediction, score, positive.
-    A valid binary-target audit should produce an empty list.
+    A valid target with at least two classes (binary or multi-class) should
+    produce an empty list.
     """
     problems: list[str] = []
     columns = set(df.columns)
@@ -172,23 +173,21 @@ def validate_roles(df: pd.DataFrame, roles: dict) -> list[str]:
     if pred and pred not in columns:
         problems.append(f"Prediction column '{pred}' is not in the dataset.")
 
+    target_values: set[str] | None = None
     if target in columns:
         tcol = df[target]
         nun = int(tcol.nunique())
         if nun == 0:
             problems.append(f"Target column '{target}' is empty.")
-        elif nun > 2:
-            problems.append(
-                f"Target column '{target}' has {nun} classes. This audit supports a binary "
-                "target (exactly two classes)."
-            )
         elif nun == 1:
-            problems.append(f"Target column '{target}' has only one class; a binary audit needs two.")
+            problems.append(f"Target column '{target}' has only one class; an audit needs at least two.")
+        else:
+            target_values = {str(v) for v in tcol.dropna().unique()}
         # Name-like heuristic warning.
         tl = target.lower().replace("_", " ").replace("-", " ")
         if any(tok in tl for tok in _IGNORE_TARGET_HINTS):
             problems.append(
-                f"'{target}' looks like an identifier/name column, not a binary outcome. "
+                f"'{target}' looks like an identifier/name column, not a real outcome. "
                 "Double-check you selected the correct target."
             )
 
@@ -202,7 +201,16 @@ def validate_roles(df: pd.DataFrame, roles: dict) -> list[str]:
     if pred in columns:
         pcol = df[pred]
         nun = int(pcol.nunique())
-        if nun > 2:
+        target_is_multiclass = target_values is not None and len(target_values) > 2
+        if target_is_multiclass:
+            pred_values = {str(v) for v in pcol.dropna().unique()}
+            unexpected = sorted(pred_values - target_values)
+            if unexpected:
+                problems.append(
+                    f"Prediction column '{pred}' contains labels not present in "
+                    f"target column '{target}': {unexpected}."
+                )
+        elif nun > 2:
             problems.append(
                 f"Prediction column '{pred}' has {nun} labels. Predictions must be binary."
             )
