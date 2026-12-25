@@ -225,6 +225,29 @@ def template_report(facts: dict, config: dict | None = None) -> str:
                 f"- **{f.get('feature')}**: importance {_fmt(f.get('value'))}, "
                 f"association with the sensitive column {_fmt(f.get('association'))}{proxy}"
             )
+        per_group = shap.get("per_group") or {}
+        if per_group:
+            lines.append("")
+            lines.append("### Per-group top drivers (top 5)")
+            for grp in sorted(per_group):
+                items = per_group[grp] or []
+                summary_str = ", ".join(
+                    f"{item.get('feature')} ({_fmt(item.get('value'))})"
+                    for item in items[:5]
+                )
+                lines.append(f"- **{grp}**: {summary_str or 'none'}")
+        cross_diff = shap.get("cross_group_diff") or []
+        if cross_diff:
+            lines.append("")
+            lines.append("### Cross-group importance differences")
+            lines.append("| Feature | Max diff | Highest group | Lowest group |")
+            lines.append("|---|---|---|---|")
+            for item in cross_diff[:5]:
+                lines.append(
+                    f"| {item.get('feature')} | {_fmt(item.get('diff'))} | "
+                    f"{item.get('max_group')} ({_fmt(item.get('max_value'))}) | "
+                    f"{item.get('min_group')} ({_fmt(item.get('min_value'))}) |"
+                )
         lines.append("- Note: SHAP shows model behavior, not causation.")
     else:
         lines.append("SHAP was not computed for this audit.")

@@ -443,3 +443,152 @@ class TestShapGuardsAndAggregation:
         assert "high_card" in names
         assert "num_feat" in names
         assert not any(name.startswith("high_card_") for name in names)
+
+
+class TestPerGroupShap:
+    @pytest.fixture
+    def explain_module(self):
+        import types
+
+        src = (BASE / "templates" / "explain.py").read_text(encoding="utf-8")
+        mod = types.ModuleType("explain_per_group")
+        exec(compile(src, "explain.py", "exec"), mod.__dict__)
+        return mod
+
+    def test_per_group_top5_and_cross_group_diff(self, explain_module):
+        # 6 source features (one of which is one-hot encoded), 2 groups (4 rows each)
+        cols = ["f1", "f2", "f3", "f4", "f5", "cat_a", "cat_b"]
+        col_source = {
+            "f1": "f1",
+            "f2": "f2",
+            "f3": "f3",
+            "f4": "f4",
+            "f5": "f5",
+            "cat_a": "cat",
+            "cat_b": "cat",
+        }
+        x_sample = pd.DataFrame(np.ones((8, len(cols))), columns=cols)
+        sens = pd.Series(["G0"] * 4 + ["G1"] * 4)
+
+        # G0: cat (0.5+0.3=0.8), f1=0.6, f2=0.4, f3=0.2, f4=0.1, f5=0.05
+        # G1: f1=0.9, f5=0.7, f2=0.4, f3=0.2, f4=0.1, cat (0.02+0.02=0.04)
+        shap_matrix = np.zeros((8, len(cols)))
+        shap_matrix[:4, :] = [0.6, 0.4, 0.2, 0.1, 0.05, 0.5, 0.3]
+        shap_matrix[4:, :] = [0.9, 0.4, 0.2, 0.1, 0.7, 0.02, 0.02]
+
+        importance_map = dict(zip(cols, np.abs(shap_matrix).mean(axis=0)))
+        summary = explain_module.make_summary(
+            "gradient_boosting",
+            {"col_source": col_source},
+            importance_map,
+            x_sample,
+            sens,
+            shap_matrix=shap_matrix,
+        )
+
+        per_group = summary["per_group"]
+        assert set(per_group) == {"G0", "G1"}
+        assert len(per_group["G0"]) == 5
+        assert len(per_group["G1"]) == 5
+        assert [item["feature"] for item in per_group["G0"]] == ["cat", "f1", "f2", "f3", "f4"]
+        assert per_group["G0"][0]["value"] == pytest.approx(0.8)
+        assert [item["feature"] for item in per_group["G1"]] == ["f1", "f5", "f2", "f3", "f4"]
+
+        diffs = summary["cross_group_diff"]
+        assert diffs[0]["feature"] == "cat"
+        assert diffs[0]["diff"] == pytest.approx(0.76)
+        assert diffs[0]["max_group"] == "G0"
+        assert diffs[0]["min_group"] == "G1"
+        assert diffs[1]["feature"] == "f5"
+        assert diffs[1]["diff"] == pytest.approx(0.65)
+
+    def test_per_group_empty_when_shap_matrix_missing(self, explain_module):
+        x_sample = pd.DataFrame({"a": [1.0, 2.0], "b": [3.0, 4.0]})
+        sens = pd.Series(["G0", "G1"])
+        summary = explain_module.make_summary(
+            "logistic_regression",
+            {"col_source": {"a": "a", "b": "b"}},
+            {"a": 0.3, "b": 0.1},
+            x_sample,
+            sens,
+            shap_matrix=None,
+        )
+        assert summary["per_group"] == {}
+        assert summary["cross_group_diff"] == []
+
+    def test_report_renders_per_group_and_passes_validator(self, tmp_path):
+        from reporting import number_validator
+        from reporting import report as report_mod
+
+        facts = {
+            "config": {"mode": "train", "target_col": "target", "sensitive_col": "group"},
+            "profile": {"n_rows": 200, "target_col": "target", "sensitive_col": "group"},
+            "group_metrics": {
+                "overall": {"accuracy": 0.85, "auroc": 0.9},
+                "groups": {
+                    "A": {"n": 100, "accuracy": 0.9, "recall": 0.8, "precision": 0.85, "fpr": 0.1, "selection_rate": 0.4},
+                    "B": {"n": 100, "accuracy": 0.8, "recall": 0.6, "precision": 0.75, "fpr": 0.2, "selection_rate": 0.3},
+                },
+                "gaps": {"equal_opportunity": {"gap": 0.2, "worse_group": "B", "better_group": "A"}},
+            },
+            "flags": {"flags": [], "primary_gap": {"metric": "equal_opportunity", "gap": 0.2}},
+            "shap_summary": {
+                "model": "gradient_boosting",
+                "top_features": [
+                    {"feature": "income", "value": 0.5, "association": 0.2, "possible_proxy": False}
+                ],
+                "per_group": {
+                    "A": [{"feature": "income", "value": 0.6}, {"feature": "age", "value": 0.2}],
+                    "B": [{"feature": "income", "value": 0.4}, {"feature": "age", "value": 0.3}],
+                },
+                "cross_group_diff": [
+                    {
+                        "feature": "income",
+                        "diff": 0.2,
+                        "max_group": "A",
+                        "max_value": 0.6,
+                        "min_group": "B",
+                        "min_value": 0.4,
+                    }
+                ],
+                "warnings": [],
+            },
+        }
+        md = report_mod.template_report(facts, facts["config"])
+        assert "### Per-group top drivers (top 5)" in md
+        assert "### Cross-group importance differences" in md
+        assert number_validator.validate(md, facts) == []
+
+    def test_end_to_end_per_group_shap_via_sandbox(self, tmp_path, monkeypatch):
+        from agent import config
+
+        monkeypatch.setattr(config, "OUTPUTS_ROOT", tmp_path)
+        monkeypatch.setenv("GAPFINDER_RUN_ID", "per_group_e2e")
+        monkeypatch.setenv("SANDBOX_MODE", "local")
+
+        rng = np.random.default_rng(7)
+        n = 240
+        group = np.array(["A"] * 120 + ["B"] * 120)
+        f1 = rng.normal(size=n)
+        f2 = rng.normal(size=n)
+        f3 = rng.normal(size=n)
+        target = ((f1 * (group == "A") + f2 * (group == "B") + 0.2 * f3) > 0).astype(int)
+        df = pd.DataFrame({"f1": f1, "f2": f2, "f3": f3, "group": group, "target": target})
+        data_path = tmp_path / "per_group.csv"
+        df.to_csv(data_path, index=False)
+
+        files = {
+            "/data/per_group.csv": data_path.read_bytes(),
+            "/data/config.json": json.dumps({"mode": "train"}).encode(),
+            "/data/model_metrics.json": json.dumps({"best_model": "logistic_regression"}).encode(),
+        }
+        ctx = {"files": files, "schema": {}, "target": "target", "sensitive": "group", "excluded": []}
+        res = loop.run_step(
+            specs.explain_spec("/data/per_group.csv"), ctx, max_retries=0, sandbox_func=sandbox.run
+        )
+        assert res.ok, res.stderr
+        summary = json.loads(res.files["shap_summary.json"])
+        assert set(summary["per_group"]) == {"A", "B"}
+        assert 1 <= len(summary["per_group"]["A"]) <= 5
+        assert 1 <= len(summary["per_group"]["B"]) <= 5
+        assert len(summary["cross_group_diff"]) >= 1

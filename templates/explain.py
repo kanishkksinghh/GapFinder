@@ -260,14 +260,14 @@ def _high_cardinality_columns(
     return {src: cnt for src, cnt in counts.items() if cnt > max_cardinality}
 
 
-def _mean_abs_shap(
+def _compute_shap_matrix(
     model,
     X_sample: pd.DataFrame,
     col_source: dict[str, str] | None = None,
     max_features: int = MAX_SHAP_FEATURES,
     max_cardinality: int = MAX_CARDINALITY,
 ):
-    """Return per-column mean |SHAP|, or None if shap is guarded out or unusable."""
+    """Return 2D SHAP matrix (n_rows, n_features), or None if guarded out or unusable."""
     n_rows, n_features = X_sample.shape
     if n_rows == 0 or n_features == 0:
         warnings.append(
@@ -324,8 +324,7 @@ def _mean_abs_shap(
                 f"({n_rows}, {n_features}); falling back to permutation importance"
             )
             return None
-        mean_abs = np.abs(raw).mean(axis=0)
-        if mean_abs.shape != (n_features,) or not np.all(np.isfinite(mean_abs)):
+        if not np.all(np.isfinite(raw)):
             warnings.append(
                 "SHAP returned non-finite or misaligned importance values; "
                 "falling back to permutation importance"
@@ -346,7 +345,27 @@ def _mean_abs_shap(
     except Exception as exc:
         warnings.append(f"shap computation failed ({exc}); using permutation importance")
         return None
-    return mean_abs
+    return raw
+
+
+def _mean_abs_shap(
+    model,
+    X_sample: pd.DataFrame,
+    col_source: dict[str, str] | None = None,
+    max_features: int = MAX_SHAP_FEATURES,
+    max_cardinality: int = MAX_CARDINALITY,
+):
+    """Return per-column mean |SHAP|, or None if shap is guarded out or unusable."""
+    raw = _compute_shap_matrix(
+        model,
+        X_sample,
+        col_source=col_source,
+        max_features=max_features,
+        max_cardinality=max_cardinality,
+    )
+    if raw is None:
+        return None
+    return np.abs(raw).mean(axis=0)
 
 
 def permutation_importance_fallback(model, Xtr, ytr, Xte, yte, feature_names):
@@ -381,7 +400,82 @@ def _reconstruct_category(x_sample: pd.DataFrame, dummy_cols: list[str]) -> pd.S
     return cats
 
 
-def make_summary(best, ctx, importance_map, x_sample: pd.DataFrame, sens_sample) -> dict:
+def compute_per_group_shap(
+    shap_matrix: np.ndarray | None,
+    x_sample: pd.DataFrame,
+    sens_sample: pd.Series,
+    col_source: dict[str, str] | None = None,
+    *,
+    top_k: int = 5,
+) -> tuple[dict[str, list[dict]], list[dict]]:
+    """Compute top-k SHAP drivers per group and cross-group importance differences."""
+    if shap_matrix is None or len(x_sample) == 0 or shap_matrix.shape != x_sample.shape:
+        return {}, []
+
+    source_map = col_source or {}
+    sens_vals = sens_sample.astype(str).to_numpy()
+    unique_groups = sorted(set(sens_vals))
+    if not unique_groups:
+        return {}, []
+
+    per_group_full: dict[str, dict[str, float]] = {}
+    per_group_top: dict[str, list[dict]] = {}
+    cols = list(x_sample.columns)
+
+    for grp in unique_groups:
+        mask = sens_vals == grp
+        if not np.any(mask):
+            continue
+        mean_abs_grp = np.abs(shap_matrix[mask]).mean(axis=0)
+        raw_map = dict(zip(cols, mean_abs_grp))
+        agg = aggregate_importances(raw_map, source_map)
+        clean_agg = {
+            k: (float(v) if np.isfinite(v) else 0.0) for k, v in agg.items()
+        }
+        per_group_full[grp] = clean_agg
+        ranked = sorted(clean_agg, key=lambda s: (-clean_agg[s], s))[:top_k]
+        per_group_top[grp] = [
+            {
+                "feature": src,
+                "source_column": src,
+                "value": clean_agg[src],
+            }
+            for src in ranked
+        ]
+
+    cross_group_diff: list[dict] = []
+    if len(per_group_full) >= 2:
+        all_sources = sorted({src for g_map in per_group_full.values() for src in g_map})
+        for src in all_sources:
+            g_vals = {grp: per_group_full[grp].get(src, 0.0) for grp in unique_groups if grp in per_group_full}
+            max_grp = max(g_vals, key=lambda g: (g_vals[g], g))
+            min_grp = min(g_vals, key=lambda g: (g_vals[g], g))
+            diff = float(g_vals[max_grp] - g_vals[min_grp])
+            cross_group_diff.append(
+                {
+                    "feature": src,
+                    "diff": diff,
+                    "max_group": max_grp,
+                    "max_value": g_vals[max_grp],
+                    "min_group": min_grp,
+                    "min_value": g_vals[min_grp],
+                    "group_values": g_vals,
+                }
+            )
+        cross_group_diff.sort(key=lambda item: (-item["diff"], item["feature"]))
+        cross_group_diff = cross_group_diff[:10]
+
+    return per_group_top, cross_group_diff
+
+
+def make_summary(
+    best,
+    ctx,
+    importance_map,
+    x_sample: pd.DataFrame,
+    sens_sample,
+    shap_matrix: np.ndarray | None = None,
+) -> dict:
     col_source = ctx.get("col_source", {})
     present_map = {c: importance_map[c] for c in x_sample.columns if c in importance_map}
     agg_importance = aggregate_importances(present_map, col_source)
@@ -413,7 +507,17 @@ def make_summary(best, ctx, importance_map, x_sample: pd.DataFrame, sens_sample)
             "association": round(float(assoc), 4),
             "possible_proxy": bool(assoc >= 0.3),
         })
-    return {"model": best, "top_features": top_features, "warnings": warnings}
+
+    per_group, cross_group_diff = compute_per_group_shap(
+        shap_matrix, x_sample, sens_sample, col_source=col_source, top_k=5
+    )
+    return {
+        "model": best,
+        "top_features": top_features,
+        "per_group": per_group,
+        "cross_group_diff": cross_group_diff,
+        "warnings": warnings,
+    }
 
 
 OUT_PNG = "/outputs/shap_bar.png"
@@ -459,9 +563,10 @@ def main() -> None:
     else:
         X_sample, sens_sample, sample_idx = ctx["X_test"], sens, np.arange(n)
 
-    mean_abs = _mean_abs_shap(model, X_sample, col_source=ctx["col_source"])
+    shap_matrix = _compute_shap_matrix(model, X_sample, col_source=ctx["col_source"])
     method = "shap"
-    if mean_abs is not None:
+    if shap_matrix is not None:
+        mean_abs = np.abs(shap_matrix).mean(axis=0)
         importance_map = dict(zip(ctx["X_test"].columns, mean_abs))
     else:
         method = "permutation"
@@ -471,7 +576,9 @@ def main() -> None:
         if not importance_map:
             raise RuntimeError("explain failed: no importance values")
 
-    summary = make_summary(best, ctx, importance_map, X_sample, sens_sample)
+    summary = make_summary(
+        best, ctx, importance_map, X_sample, sens_sample, shap_matrix=shap_matrix
+    )
     with open("/outputs/shap_summary.json", "w", encoding="utf-8") as fh:
         json.dump(summary, fh, indent=2)
 
