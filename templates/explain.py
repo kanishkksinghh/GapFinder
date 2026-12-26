@@ -19,6 +19,7 @@ import sys
 
 import numpy as np
 import pandas as pd
+from scipy import sparse as sp_sparse
 from scipy import stats as sp_stats
 from sklearn.ensemble import GradientBoostingClassifier
 from sklearn.inspection import permutation_importance
@@ -33,6 +34,8 @@ EXPLAIN_SEED = 20250925
 MAX_ROWS = 500
 MAX_SHAP_FEATURES = 200
 MAX_CARDINALITY = 50
+MIN_FEATURES_FOR_SPARSITY_GUARD = 20
+MAX_ZERO_FRACTION = 0.95
 
 warnings: list[str] = []
 
@@ -291,13 +294,35 @@ def _compute_shap_matrix(
                 "falling back to permutation importance"
             )
             return None
+    if sp_sparse.issparse(X_sample):
+        warnings.append(
+            f"skipped SHAP: sparse input matrix ({n_rows}x{n_features}) is not "
+            "supported safely; falling back to permutation importance"
+        )
+        return None
+    try:
+        samples = X_sample.to_numpy()
+    except MemoryError as exc:
+        warnings.append(
+            f"SHAP input densification ran out of memory ({exc or 'MemoryError'}); "
+            "falling back to permutation importance"
+        )
+        return None
+    if n_features >= MIN_FEATURES_FOR_SPARSITY_GUARD:
+        zero_fraction = float(np.mean(samples == 0))
+        if zero_fraction >= MAX_ZERO_FRACTION:
+            warnings.append(
+                f"skipped SHAP: encoded matrix is too sparse ({zero_fraction:.0%} "
+                f"zero values across {n_features} features); "
+                "falling back to permutation importance"
+            )
+            return None
     try:
         import shap
     except Exception as exc:
         warnings.append(f"shap unavailable ({exc}); using permutation importance")
         return None
     try:
-        samples = X_sample.to_numpy()
         if isinstance(model, Pipeline) and "lr" in model.named_steps:
             # Linear explainer works in the scaled space; column order is unchanged.
             scaled = model.named_steps["scale"].transform(samples)
