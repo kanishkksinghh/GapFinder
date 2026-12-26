@@ -402,6 +402,97 @@ class TestShapGuardsAndAggregation:
         assert top[1]["source_column"] == "age"
         assert top[1]["value"] == pytest.approx(0.40)
 
+    def test_sparse_matrix_input_falls_back_without_calling_shap(self, explain_module, monkeypatch):
+        import sys
+        import types
+        from scipy import sparse
+
+        called = False
+
+        def _boom(*a, **k):
+            nonlocal called
+            called = True
+            raise AssertionError("shap should not be called for sparse input")
+
+        monkeypatch.setitem(
+            sys.modules,
+            "shap",
+            types.SimpleNamespace(TreeExplainer=_boom, LinearExplainer=_boom),
+        )
+        X = sparse.csr_matrix(np.ones((10, 3)))
+        res = explain_module._mean_abs_shap(object(), X)
+        assert res is None
+        assert not called
+        assert any("sparse input matrix" in w and "permutation" in w for w in explain_module.warnings)
+
+    def test_sparse_one_hot_columns_fall_back_without_calling_shap(
+        self, explain_module, monkeypatch
+    ):
+        import sys
+        import types
+
+        called = False
+
+        def _boom(*a, **k):
+            nonlocal called
+            called = True
+            raise AssertionError("shap should not be called for sparse one-hot columns")
+
+        monkeypatch.setitem(
+            sys.modules,
+            "shap",
+            types.SimpleNamespace(TreeExplainer=_boom, LinearExplainer=_boom),
+        )
+        n_rows, n_cols = 40, 30
+        data = np.zeros((n_rows, n_cols))
+        data[np.arange(n_rows), np.arange(n_rows) % n_cols] = 1.0
+        cols = [f"cat_{i}" for i in range(n_cols)]
+        col_source = {c: "cat" for c in cols}
+        X = pd.DataFrame(data, columns=cols)
+
+        res = explain_module._mean_abs_shap(
+            object(), X, col_source=col_source, max_features=50, max_cardinality=50
+        )
+        assert res is None
+        assert not called
+        assert any("too sparse" in w and "permutation" in w for w in explain_module.warnings)
+
+    @pytest.mark.parametrize("model_kind", ["tree", "linear"])
+    def test_dense_inputs_still_use_shap(self, explain_module, monkeypatch, model_kind):
+        import sys
+        import types
+        from sklearn.linear_model import LogisticRegression
+        from sklearn.pipeline import Pipeline
+        from sklearn.preprocessing import StandardScaler
+
+        captured = {}
+
+        class _DenseExplainer:
+            def __init__(self, *a, **k):
+                captured["init"] = True
+
+            def __call__(self, data):
+                captured["shape"] = np.asarray(data).shape
+                return types.SimpleNamespace(values=np.ones(np.asarray(data).shape))
+
+        monkeypatch.setitem(
+            sys.modules,
+            "shap",
+            types.SimpleNamespace(TreeExplainer=_DenseExplainer, LinearExplainer=_DenseExplainer),
+        )
+        rng = np.random.default_rng(1)
+        X = pd.DataFrame(rng.normal(size=(12, 3)), columns=["a", "b", "c"])
+        if model_kind == "linear":
+            y = np.array([0, 1] * 6)
+            model = Pipeline([("scale", StandardScaler()), ("lr", LogisticRegression())]).fit(X, y)
+        else:
+            model = object()
+
+        res = explain_module._mean_abs_shap(model, X)
+        assert res is not None
+        assert np.allclose(res, [1.0, 1.0, 1.0])
+        assert captured["shape"] == (12, 3)
+
     def test_end_to_end_high_cardinality_fallback_via_sandbox(self, tmp_path, monkeypatch):
         from agent import code_utils, config
 
